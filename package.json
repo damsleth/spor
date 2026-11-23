@@ -12,7 +12,7 @@
     "serve": "node --disable-warning=ExperimentalWarning bin/spor.mjs serve"
   },
   "devDependencies": {
-    "wrangler": "4.125.0"
+    "wrangler": "4.166.0"
   },
   "bin": {
     "spor": "bin/spor.mjs"
