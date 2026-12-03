@@ -36,7 +36,10 @@ export function openStore(file = ":memory:") {
 INSERT INTO hits (hour, ${kept.join(", ")}, source, n) SELECT hour, ${kept.join(", ")}, source, n FROM hits_old;
 DROP TABLE hits_old; COMMIT`)
   }
+  // the primary key leads with the hour; hits_host lets a report for one host read only that
+  // host's rows (it covers every column, so it doubles the file)
   db.exec(`${createHits("hits")};
+CREATE INDEX IF NOT EXISTS hits_host ON hits (host, hour, n);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`)
 
   const upsert = db.prepare(`INSERT INTO hits (hour, ${FIELDS.join(", ")}, source, n) VALUES (?, ${FIELDS.map(() => "?").join(", ")}, ?, ?)
@@ -125,7 +128,8 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
       const cls = f.class || (f.view === "sink" ? "" : "human")
       if (cls) {
         clearClassed.run()
-        db.prepare(`INSERT INTO temp.classed SELECT ua, bot, asorg FROM hits WHERE hour >= ? AND hour < ? GROUP BY ua, bot, asorg HAVING ${classSql(cls, COLS)}`).run(w.fromSeconds, w.toSeconds)
+        const fill = [w.fromSeconds, w.toSeconds]
+        db.prepare(`INSERT INTO temp.classed SELECT ua, bot, asorg FROM hits WHERE hour >= ? AND hour < ?${hostSql(h, config, "host", (v) => (fill.push(v), "?"))} GROUP BY ua, bot, asorg HAVING ${classSql(cls, COLS)}`).run(...fill)
       }
       const inClass = cls ? " AND (ua, bot, asorg) IN temp.classed" : ""
       const classFilter = f.class ? inClass : ""
