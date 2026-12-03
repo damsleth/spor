@@ -47,6 +47,10 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
   // nginx counted as traffic already: only the sinkhole view reads it
   const deleteAE = db.prepare("DELETE FROM hits WHERE source IN ('ae', 'sink') AND hour >= ? AND hour < ?")
   const hasAE = db.prepare("SELECT 1 AS yes FROM hits WHERE source = 'ae' AND host = ? LIMIT 1")
+  // a class reads only ua, bot and asorg: rows() classifies each distinct triple in its window once,
+  // into temp.classed, instead of running the class's LIKE chain on every row of every query
+  db.exec("CREATE TEMP TABLE IF NOT EXISTS classed (ua TEXT, bot TEXT, asorg TEXT, PRIMARY KEY (ua, bot, asorg)) WITHOUT ROWID")
+  const clearClassed = db.prepare("DELETE FROM temp.classed")
 
   const meta = (key) => getMeta.get(key)?.value ?? null
   const cutover = (host) => {
@@ -117,11 +121,18 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
         values.push(v)
         return "?"
       }
+      // the class filter (or, without one, the people tables' human class) as temp.classed
+      const cls = f.class || (f.view === "sink" ? "" : "human")
+      if (cls) {
+        clearClassed.run()
+        db.prepare(`INSERT INTO temp.classed SELECT ua, bot, asorg FROM hits WHERE hour >= ? AND hour < ? GROUP BY ua, bot, asorg HAVING ${classSql(cls, COLS)}`).run(w.fromSeconds, w.toSeconds)
+      }
+      const inClass = cls ? " AND (ua, bot, asorg) IN temp.classed" : ""
+      const classFilter = f.class ? inClass : ""
+      // tables of people follow a class filter when there is one, and show humans otherwise
+      const people = f.class ? "" : inClass
       // bait kept apart from traffic (source "sink") counts in the sinkhole view only
-      const where = `FROM hits WHERE hour >= ? AND hour < ?${f.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", bind)}${filterSql(f, COLS, (v) => {
-        values.push(v)
-        return "?"
-      })}`
+      const where = `FROM hits WHERE hour >= ? AND hour < ?${f.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", bind)}${filterSql({ ...f, class: "" }, COLS, bind)}${classFilter}`
       // the map's places skip the country and city filters (their own bound values)
       const { country, city, ...rest } = f
       // the selected places sort first (sel), so the LIMIT never drops them; its values come first
@@ -131,11 +142,9 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
         placeValues.push(v)
         return "?"
       }
-      const wherePlaces = `FROM hits WHERE hour >= ? AND hour < ?${rest.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", placeBind)}${filterSql(rest, COLS, placeBind)}`
+      const wherePlaces = `FROM hits WHERE hour >= ? AND hour < ?${rest.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", placeBind)}${filterSql({ ...rest, class: "" }, COLS, placeBind)}${classFilter}`
       const n = "SUM(n) AS n"
       const ok = "status >= '200' AND status < '300'"
-      const people = f.class || f.view === "sink" ? "" : ` AND ${classSql("human", COLS)}`
-      const human = classSql("human", COLS)
       const bucket = w.step * 3600
       const all = (sql) => db.prepare(sql).all(...values)
       return {
@@ -145,10 +154,10 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
         paths: all(`SELECT host, path, status, ${n} ${where} GROUP BY host, path, status ORDER BY n DESC, host, path, status LIMIT 500`),
         origins: all(`SELECT host, origin, ${n} ${where} AND origin != '' GROUP BY host, origin ORDER BY n DESC, host, origin LIMIT 50`),
         geo: all(`SELECT host, country, region, city, lat, lon, ${n} ${where} AND ${ok} AND city != ''${people} GROUP BY host, country, region, city, lat, lon ORDER BY n DESC, host, country, region, city, lat, lon LIMIT ${LIMITS.geo}`),
-        places: db.prepare(`SELECT host, country, region, city, lat, lon, ${selSql} AS sel, ${n} ${wherePlaces} AND ${ok} AND city != '' AND lat != ''${rest.class || rest.view === "sink" ? "" : ` AND ${human}`} GROUP BY host, country, region, city, lat, lon, sel ORDER BY sel DESC, n DESC, host, country, region, city, lat, lon LIMIT ${LIMITS.geo}`).all(...placeValues),
+        places: db.prepare(`SELECT host, country, region, city, lat, lon, ${selSql} AS sel, ${n} ${wherePlaces} AND ${ok} AND city != '' AND lat != ''${people} GROUP BY host, country, region, city, lat, lon, sel ORDER BY sel DESC, n DESC, host, country, region, city, lat, lon LIMIT ${LIMITS.geo}`).all(...placeValues),
         networks: all(`SELECT host, asn, asorg, ${n} ${where} AND asn != '' GROUP BY host, asn, asorg ORDER BY n DESC, host, asn, asorg LIMIT ${LIMITS.networks}`),
         // the class reads only ua, bot and asorg: tested once per group, not per row (most of the time)
-        agents: all(`SELECT host, ua, bot, asorg, ${n} ${where} GROUP BY host, ua, bot, asorg HAVING NOT ${human} ORDER BY n DESC, host, ua, bot, asorg LIMIT ${LIMITS.agents}`),
+        agents: all(`SELECT host, ua, bot, asorg, ${n} ${where} GROUP BY host, ua, bot, asorg HAVING NOT ${classSql("human", COLS)} ORDER BY n DESC, host, ua, bot, asorg LIMIT ${LIMITS.agents}`),
         visitors: all(`SELECT host, strftime('%Y-%m-%d', hour, 'unixepoch') AS day, count(DISTINCT visitor) AS v ${where} AND visitor != ''${people} GROUP BY host, day`),
         visitorsHours: all(`SELECT host, strftime('%Y-%m-%d %H:00:00', (hour / ${bucket}) * ${bucket}, 'unixepoch') AS day, count(DISTINCT visitor) AS v ${where} AND visitor != ''${people} GROUP BY host, day`),
         ips: all(`SELECT host, ip, asorg, country, ${n} ${where} AND ip != '' GROUP BY host, ip, asorg, country ORDER BY n DESC, host, ip, asorg, country LIMIT ${LIMITS.ips}`),
