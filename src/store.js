@@ -24,7 +24,8 @@ const hourOf = (seconds) => Math.floor(seconds / HOUR) * HOUR
 
 export function openStore(file = ":memory:") {
   const db = new DatabaseSync(file)
-  db.exec("PRAGMA journal_mode = WAL")
+  // a checkpoint truncates the WAL back to 64 MB; a bulk write (an index build, a backfill) left it at its peak
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = 67108864")
   // AE's LIKE is case-sensitive; SQLite's isn't by default, and *.domain hosts match with LIKE
   db.exec("PRAGMA case_sensitive_like = ON")
   const columns = db.prepare("SELECT name FROM pragma_table_info('hits')").all().map((r) => r.name)
