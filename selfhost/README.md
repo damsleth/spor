@@ -63,7 +63,7 @@ Environment, read from the process environment or `./.dev.vars`:
 | `SPOR_SYSLOG` | (off) | UDP address for nginx, e.g. `127.0.0.1:2651` |
 | `INGEST_TOKEN` | (off) | Bearer token for `POST /api/ingest` |
 | `CF_ACCOUNT_ID`, `CF_ANALYTICS_TOKEN` | (off) | AE pull (Account Analytics:Read) |
-| `SPOR_AE_SYNC_MINUTES` | `5` | AE pull interval. After the backfill each pull is one query (the last few hours), about 300 of Workers Free's 10,000 AE reads a day; the dashboard costs 11 per uncached view |
+| `SPOR_AE_SYNC_MINUTES` | `5` | AE pull interval. After the backfill each pull is one query (the last few hours), about 300 of Workers Free's 10,000 AE reads a day; the dashboard costs 11 per uncached view. Reports are cached until the next pull, which recomputes the unfiltered 1, 7 and 31 day views ahead (with no AE pull, on the same interval) |
 
 ## Install (systemd and nginx)
 

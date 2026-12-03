@@ -11,10 +11,12 @@
 // Started by `spor serve`. Put it behind a reverse proxy or `tailscale serve`; it speaks plain HTTP.
 import { createServer } from "node:http"
 import { createSocket } from "node:dgram"
+import { Worker } from "node:worker_threads"
+import { once } from "node:events"
 import { createHash, randomBytes } from "node:crypto"
 import { Readable } from "node:stream"
 import { dirname, join } from "node:path"
-import { requireConfig, safeEqual, AE_COLUMNS } from "./report.js"
+import { requireConfig, safeEqual, AE_COLUMNS, clampDays, validHost, parseFilters } from "./report.js"
 import { handle, text } from "./http.js"
 import { openStore, HOUR, FIELDS } from "./store.js"
 import { openGeo, CREDIT } from "./geo.js"
@@ -239,6 +241,72 @@ function toRequest(req, base) {
   return new Request(new URL(req.url, base), { method: req.method, headers, body: hasBody ? Readable.toWeb(req) : undefined, duplex: hasBody ? "half" : undefined })
 }
 
+// Reports run in a worker thread (src/report-worker.js) on its own connection, so a slow one never
+// blocks ingest here. Each report is kept until refresh(), which recomputes the unfiltered views of
+// every host for the dashboard's 1, 7 and 31 days and drops everything else.
+function reportWorker(file, spor, config) {
+  let worker = null
+  let next = 0
+  let memo = new Map()
+  let refreshing = null
+  let closed = false
+  const pending = new Map()
+  const start = () => {
+    const w = new Worker(new URL("./report-worker.js", import.meta.url), { workerData: { file, spor } })
+    w.on("message", ({ id, rows, error }) => {
+      const p = pending.get(id)
+      pending.delete(id)
+      if (error === undefined) p.resolve(rows)
+      else p.reject(new Error(error))
+    })
+    w.on("error", (error) => console.log(`spor: report worker failed: ${error.message}`))
+    // a crashed worker fails what it held; the next report starts a new one
+    w.on("exit", () => {
+      if (worker === w) worker = null
+      for (const p of pending.values()) p.reject(new Error("report worker stopped"))
+      pending.clear()
+    })
+    return w
+  }
+  const run = (days, host, filters) => new Promise((resolve, reject) => {
+    if (closed) return reject(new Error("report worker stopped"))
+    const id = next++
+    pending.set(id, { resolve, reject })
+    worker ??= start()
+    worker.postMessage({ id, days, host, filters })
+  })
+  const key = (days, host, filters) => JSON.stringify([days, host, filters])
+  return {
+    rows(days, host, filters) {
+      const k = key(days, host, filters)
+      if (!memo.has(k)) {
+        const p = run(days, host, filters)
+        // a failed report is not kept
+        p.catch(() => memo.get(k) === p && memo.delete(k))
+        memo.set(k, p)
+      }
+      return memo.get(k)
+    },
+    refresh() {
+      refreshing ??= (async () => {
+        const fresh = [1, 7, 31].map((d) => [clampDays(String(d)), validHost(null, config), parseFilters(new URLSearchParams())])
+        const done = await Promise.allSettled(fresh.map((args) => run(...args)))
+        // the old reports serve until the new ones are in
+        memo = new Map(fresh.flatMap((args, i) => done[i].status === "fulfilled" ? [[key(...args), Promise.resolve(done[i].value)]] : []))
+      })().finally(() => { refreshing = null })
+      return refreshing
+    },
+    async close() {
+      closed = true
+      const w = worker
+      worker = null
+      if (!w) return
+      w.postMessage({ close: true })
+      await once(w, "exit")
+    }
+  }
+}
+
 // env: DASHBOARD_PASSWORD (required unless SPOR_AUTH=off), SPOR_AUTH, SPOR_DB, SPOR_GEO_DB (default
 // geo.db beside SPOR_DB), SPOR_LISTEN, SPOR_SYSLOG, INGEST_TOKEN, CF_ACCOUNT_ID + CF_ANALYTICS_TOKEN,
 // SPOR_AE_SYNC_MINUTES
@@ -260,6 +328,8 @@ export async function startServer({ spor, env = process.env, fetchImpl = fetch }
   const timers = []
   let running = null
   let synced = false
+  const minutes = Math.max(1, Number(env.SPOR_AE_SYNC_MINUTES) || 5)
+  const reports = config ? reportWorker(env.SPOR_DB || "spor.db", spor, config) : null
 
   const server = createServer(async (req, res) => {
     let response
@@ -270,8 +340,8 @@ export async function startServer({ spor, env = process.env, fetchImpl = fetch }
         response = config && (env.DASHBOARD_PASSWORD || open) ? await ingest(request, { token: env.INGEST_TOKEN, config, store }) : text(503, "spor is not configured")
       } else {
         response = await handle(request, {
-          ready: true, password: env.DASHBOARD_PASSWORD, open, spor, source: "the spor database", cache: null, credit: geo ? CREDIT : "",
-          rows: async (days, host, cfg, filters) => store.rows(days, host, cfg, Date.now(), filters)
+          ready: true, password: env.DASHBOARD_PASSWORD, open, spor, source: "the spor database", cache: `cached up to ${minutes} min`, credit: geo ? CREDIT : "",
+          rows: (days, host, cfg, filters) => reports.rows(days, host, filters)
         })
       }
     } catch (error) {
@@ -306,31 +376,33 @@ export async function startServer({ spor, env = process.env, fetchImpl = fetch }
     console.log(`spor: nginx syslog on udp ${at.host}:${udp.address().port} for ${config.local.size} local hosts`)
   }
 
-  if (env.CF_ACCOUNT_ID && env.CF_ANALYTICS_TOKEN && config) {
-    const secrets = { accountId: env.CF_ACCOUNT_ID, token: env.CF_ANALYTICS_TOKEN }
-    const minutes = Math.max(1, Number(env.SPOR_AE_SYNC_MINUTES) || 5)
-    const sync = () => {
-      // the first sync (the backfill) is logged; later ones only when they fail
-      running ??= syncAE(store, secrets, config, { fetchImpl })
-        .then((n) => {
-          if (!synced) console.log(`spor: AE sync pulled ${n} rows`)
-          synced = true
-        })
-        .catch((error) => console.log(`spor: AE sync failed: ${error.message}`))
-        .finally(() => { running = null })
-      return running
-    }
-    timers.push(setInterval(sync, minutes * 60000))
-    sync()
+  const ae = env.CF_ACCOUNT_ID && env.CF_ANALYTICS_TOKEN && config
+  const secrets = ae ? { accountId: env.CF_ACCOUNT_ID, token: env.CF_ANALYTICS_TOKEN } : null
+  const sync = () => {
+    if (!ae) return Promise.resolve()
+    // the first sync (the backfill) is logged; later ones only when they fail
+    running ??= syncAE(store, secrets, config, { fetchImpl })
+      .then((n) => {
+        if (!synced) console.log(`spor: AE sync pulled ${n} rows`)
+        synced = true
+      })
+      .catch((error) => console.log(`spor: AE sync failed: ${error.message}`))
+      .finally(() => { running = null })
+    return running
   }
+  // the reports refresh after each sync, so they hold the AE data it pulled
+  const tick = () => sync().then(() => reports?.refresh())
+  if (config) timers.push(setInterval(tick, minutes * 60000))
+  if (ae) tick()
 
   return {
-    server, udp, store,
+    server, udp, store, reports,
     port: server.address().port,
     syncing: () => running,
     async stop() {
       for (const t of timers) clearInterval(t)
       await running
+      await reports?.close()
       udp?.close()
       await new Promise((resolve) => server.close(resolve))
       store.close()

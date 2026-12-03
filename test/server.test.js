@@ -79,13 +79,26 @@ test("dashboard and /api/report come from SQLite, with the Worker's headers", as
     assert.equal(res.headers.get("cache-control"), "no-store")
     const html = await res.text()
     assert.match(html, /<h2>app\.example\.net <span class="desc">demo app/)
-    assert.doesNotMatch(html, /cached up to/)
+    assert.match(html, /cached up to 5 min/)
     const api = await (await get("/api/report?days=1", { headers: { authorization: basic("pw") } })).json()
     assert.equal(api.hosts[0].host, "app.example.net")
     assert.equal(api.hosts[0].pageviews, 1)
     const head = await get("/", { method: "HEAD", headers: { authorization: basic("pw") } })
     assert.equal(head.status, 200)
     assert.equal(await head.text(), "")
+  })
+})
+
+test("a report is kept until the refresh, which recomputes the unfiltered views and drops the rest", async () => {
+  await withServer({}, async (app, get) => {
+    const hosts = async (q) => (await (await get(`/api/report?${q}`, { headers: { authorization: basic("pw") } })).json()).hosts.length
+    assert.equal(await hosts("days=1"), 0)
+    assert.equal(await hosts("days=1&country=NO"), 0)
+    app.store.addLocal({ host: "app.example.net", path: "/", referer: "", ua: chrome, country: "NO", status: "200", bot: "", origin: "", method: "GET" }, "nginx")
+    assert.equal(await hosts("days=1"), 0, "kept")
+    await app.reports.refresh()
+    assert.equal(await hosts("days=1"), 1, "recomputed")
+    assert.equal(await hosts("days=1&country=NO"), 1, "dropped, so computed anew")
   })
 })
 
