@@ -54,6 +54,8 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
   // into temp.classed, instead of running the class's LIKE chain on every row of every query
   db.exec("CREATE TEMP TABLE IF NOT EXISTS classed (ua TEXT, bot TEXT, asorg TEXT, PRIMARY KEY (ua, bot, asorg)) WITHOUT ROWID")
   const clearClassed = db.prepare("DELETE FROM temp.classed")
+  // every distinct host, one hits_host seek each (a loose index scan)
+  const knownHosts = db.prepare("WITH RECURSIVE k(host) AS (SELECT min(host) FROM hits UNION ALL SELECT (SELECT min(host) FROM hits WHERE host > k.host) FROM k WHERE k.host IS NOT NULL) SELECT host FROM k WHERE host IS NOT NULL")
 
   const meta = (key) => getMeta.get(key)?.value ?? null
   const cutover = (host) => {
@@ -119,6 +121,8 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
       const f = parseFilters(new URLSearchParams(Object.entries(filters).filter(([, v]) => typeof v === "string")), now)
       const w = span(clampDays(String(days)), f, now)
       const h = validHost(host, config)
+      // a *.domain becomes the names under it, so hits_host serves it
+      const known = h?.includes("*.") ? knownHosts.all().map((r) => r.host) : null
       const values = [w.fromSeconds, w.toSeconds]
       const bind = (v) => {
         values.push(v)
@@ -129,14 +133,14 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
       if (cls) {
         clearClassed.run()
         const fill = [w.fromSeconds, w.toSeconds]
-        db.prepare(`INSERT INTO temp.classed SELECT ua, bot, asorg FROM hits WHERE hour >= ? AND hour < ?${hostSql(h, config, "host", (v) => (fill.push(v), "?"))} GROUP BY ua, bot, asorg HAVING ${classSql(cls, COLS)}`).run(...fill)
+        db.prepare(`INSERT INTO temp.classed SELECT ua, bot, asorg FROM hits WHERE hour >= ? AND hour < ?${hostSql(h, config, "host", (v) => (fill.push(v), "?"), known)} GROUP BY ua, bot, asorg HAVING ${classSql(cls, COLS)}`).run(...fill)
       }
       const inClass = cls ? " AND (ua, bot, asorg) IN temp.classed" : ""
       const classFilter = f.class ? inClass : ""
       // tables of people follow a class filter when there is one, and show humans otherwise
       const people = f.class ? "" : inClass
       // bait kept apart from traffic (source "sink") counts in the sinkhole view only
-      const where = `FROM hits WHERE hour >= ? AND hour < ?${f.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", bind)}${filterSql({ ...f, class: "" }, COLS, bind)}${classFilter}`
+      const where = `FROM hits WHERE hour >= ? AND hour < ?${f.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", bind, known)}${filterSql({ ...f, class: "" }, COLS, bind)}${classFilter}`
       // the map's places skip the country and city filters (their own bound values)
       const { country, city, ...rest } = f
       // the selected places sort first (sel), so the LIMIT never drops them; its values come first
@@ -146,7 +150,7 @@ ON CONFLICT DO UPDATE SET n = n + excluded.n`)
         placeValues.push(v)
         return "?"
       }
-      const wherePlaces = `FROM hits WHERE hour >= ? AND hour < ?${rest.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", placeBind)}${filterSql({ ...rest, class: "" }, COLS, placeBind)}${classFilter}`
+      const wherePlaces = `FROM hits WHERE hour >= ? AND hour < ?${rest.view === "sink" ? "" : " AND source != 'sink'"}${hostSql(h, config, "host", placeBind, known)}${filterSql({ ...rest, class: "" }, COLS, placeBind)}${classFilter}`
       const n = "SUM(n) AS n"
       const ok = "status >= '200' AND status < '300'"
       const bucket = w.step * 3600

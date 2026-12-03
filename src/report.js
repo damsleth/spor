@@ -233,16 +233,18 @@ export function selectedHosts(host, config) {
 }
 
 // the host condition for queries(): AE gets quoted literals, SQLite placeholders through lit. A
-// domain is itself or anything ending in ".domain" (a validated host name has no quote, % or _)
-export function hostSql(host, config, col, lit) {
+// domain is itself or anything ending in ".domain" (a validated host name has no quote, % or _).
+// With `known` (every host the store holds) a domain becomes the names under it, which an index
+// on the host column can serve and LIKE '%...' can't.
+export function hostSql(host, config, col, lit, known = null) {
   if (!host) return ""
   const parts = []
-  const names = selectedHosts(host, config)
-  if (names.length) parts.push(`${col} IN (${names.map(lit).join(", ")})`)
-  for (const item of host.split(",").filter((i) => i.startsWith("*."))) {
-    const d = item.slice(2)
-    parts.push(`${col} = ${lit(d)}`, `${col} = ${lit(`${d}.`)}`, `${col} LIKE ${lit(`%.${d}`)}`, `${col} LIKE ${lit(`%.${d}.`)}`)
-  }
+  const domains = host.split(",").filter((i) => i.startsWith("*.")).map((i) => i.slice(2))
+  const under = (h, d) => h === d || h === `${d}.` || h.endsWith(`.${d}`) || h.endsWith(`.${d}.`)
+  const names = [...new Set([...selectedHosts(host, config), ...(known || []).filter((h) => domains.some((d) => under(h, d)))])]
+  // a known domain with nothing under it matches nothing: IN ()
+  if (names.length || (known && domains.length)) parts.push(`${col} IN (${names.map(lit).join(", ")})`)
+  if (!known) for (const d of domains) parts.push(`${col} = ${lit(d)}`, `${col} = ${lit(`${d}.`)}`, `${col} LIKE ${lit(`%.${d}`)}`, `${col} LIKE ${lit(`%.${d}.`)}`)
   return parts.length ? ` AND (${parts.join(" OR ")})` : ""
 }
 

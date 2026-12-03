@@ -94,3 +94,12 @@ test("the detail rows keep AE's cap, so partial still means partial", () => {
   assert.equal(r.ok.length, OK_LIMIT)
   assert.equal(build(r, config).partial, true)
 })
+
+test("a *.domain host is the domain and every name under it, nothing for an empty domain", () => {
+  const s = openStore()
+  for (const host of ["a.example.net", "example.net.", "b.a.example.net", "notexample.net", "example.org"]) s.addLocal(page({ host }), "nginx", T)
+  const hosts = (h) => plain(s.rows(1, h, config, NOW).totals).map((r) => r.host).sort()
+  assert.deepEqual(hosts("*.example.net"), ["a.example.net", "b.a.example.net", "example.net."])
+  assert.deepEqual(hosts("*.example.net,example.org"), ["a.example.net", "b.a.example.net", "example.net.", "example.org"])
+  assert.deepEqual(hosts("*.nothing.example"), [])
+})
