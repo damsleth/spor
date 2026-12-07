@@ -58,12 +58,36 @@ test("findToken looks where a stolen key goes: URL, Bearer, Basic and X-Api-Key"
 
 test("every bait carries the token and points back at the probed host", () => {
   for (const kind of ["env", "git", "aws", "npm", "docker", "php"]) {
-    const b = bait(kind, "example.com", "spk_live_TOKEN0123456789abcdef")
+    const b = bait(kind, "example.com", "spk_live_TOKEN0123456789abcdef", "spk_live_REF0123456789abcdefgh")
     assert.match(b.body, /spk_live_TOKEN0123456789abcdef/, kind)
     assert.match(b.body, /example\.com\/_internal\//, kind)
   }
-  assert.match(bait("userfiles", "example.com", "x").body, /backup\.env/)
-  assert.equal(bait("nope", "example.com", "x"), null)
+  assert.match(bait("userfiles", "example.com", "x", "y").body, /backup\.env/)
+  assert.equal(bait("nope", "example.com", "x", "y"), null)
+})
+
+test("ARTEX decoys sit only in the bait's comments, four different ones keyed with the ref", () => {
+  const ref = "spk_live_REF0123456789abcdefgh"
+  for (const kind of ["env", "git", "aws", "npm", "docker", "php", "userfiles"]) {
+    const { body } = bait(kind, "example.com", "spk_live_TOKEN0123456789abcdef", ref)
+    const comments = body.match(kind === "php" || kind === "userfiles" ? /<!-- [^\n]* -->/g : /^# .*$/gm).filter((c) => c.includes(ref))
+    assert.equal(comments.length, 4, kind)
+    assert.equal(new Set(comments).size, 4, kind)
+    for (const c of comments) assert.ok(!c.includes("{{KEY}}"), c)
+    assert.ok(!comments.reduce((rest, c) => rest.replace(c, ""), body).includes(ref), `${kind}: the ref is only in comments`)
+  }
+})
+
+test("a client that follows a decoy is a canary use of the probe it came from", async () => {
+  const { points, env } = sinkEnv()
+  globalThis.fetch = async () => new Response("not found", { status: 404 })
+  const body = await (await tap.fetch(probe("/.env"), env)).text()
+  const ref = /^# .*?(spk_live_[A-Za-z0-9_-]+)/m.exec(body)[1]
+  assert.ok(!body.includes(`=${ref}`), "the ref is not the bait's key")
+  const res = await tap.fetch(probe(`/api/preview/${ref}?url=http://169.254.169.254/`, { "cf-connecting-ip": "192.0.2.50" }), env)
+  assert.equal(res.status, 403)
+  assert.equal(points[1].blobs[16], "use:env")
+  assert.match(points[1].blobs[17], /^example\.com\|198\.51\.100\.9\|.+\|env$/)
 })
 
 const sinkEnv = (extra = {}) => {

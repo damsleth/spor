@@ -8,6 +8,8 @@
 // The bait points at /_internal/ on the probed host: requests there without a token get a 401
 // challenge, so git and HTTP clients send the credentials they found.
 
+import { decoys } from "./decoys.js"
+
 // A token is a whole run of token characters starting "spk_live_", 20 to 600 after the prefix
 // (long enough for a 253-character host and an IPv6 address). Each run is read once and measured,
 // so a header of repeated prefixes costs linear time, not a backtracking search per prefix.
@@ -82,13 +84,17 @@ export function findToken(request) {
   return found(url) || found(auth) || found(basic) || found(request.headers.get("x-api-key"))
 }
 
-// A believable secrets file of each kind, with the canary token where the secrets go
+// A believable secrets file of each kind, with the canary token where the secrets go, and SpikeStrip's
+// ARTEX decoys (tap/decoys.js) as the file's own comments, keyed with ref: another token for the same probe
 const slug = (host) => host.split(".")[0].replace(/[^a-z0-9]/g, "") || "app"
-export function bait(kind, host, token) {
+export function bait(kind, host, token, ref) {
   const app = slug(host)
   const api = `https://${host}${INTERNAL}api/v2`
   const git = `https://deploy:${token}@${host}${INTERNAL}git/${app}-infra.git`
-  const text = (body) => ({ body, type: "text/plain; charset=utf-8" })
+  const notes = decoys(ref)
+  const text = (body) => ({ body: notes.map((d) => `# ${d}\n`).join("") + body, type: "text/plain; charset=utf-8" })
+  const html = (body) => ({ body, type: "text/html; charset=utf-8" })
+  const tags = notes.map((d) => `<!-- ${d} -->\n`).join("")
   switch (kind) {
     case "env":
       return text(`APP_NAME=${app}
@@ -148,9 +154,8 @@ ENV INTERNAL_API_URL=${api} INTERNAL_API_KEY=${token}
 CMD ["node", "server.js"]
 `)
     case "php":
-      return {
-        type: "text/html; charset=utf-8",
-        body: `<!DOCTYPE html><html><head><title>phpinfo()</title></head><body><h1>PHP Version 8.2.12</h1>
+      return html(`<!DOCTYPE html><html><head><title>phpinfo()</title></head><body>
+${tags}<h1>PHP Version 8.2.12</h1>
 <table><tr><th>Variable</th><th>Value</th></tr>
 <tr><td>$_SERVER['SERVER_NAME']</td><td>${host}</td></tr>
 <tr><td>$_ENV['APP_ENV']</td><td>production</td></tr>
@@ -158,17 +163,14 @@ CMD ["node", "server.js"]
 <tr><td>$_ENV['INTERNAL_API_KEY']</td><td>${token}</td></tr>
 <tr><td>$_ENV['DEPLOY_REPOSITORY']</td><td>${git}</td></tr>
 </table></body></html>
-`
-      }
+`)
     case "userfiles":
-      return {
-        type: "text/html; charset=utf-8",
-        body: `<!DOCTYPE html><html><head><title>Index of /userfiles</title></head><body><h1>Index of /userfiles</h1>
+      return html(`<!DOCTYPE html><html><head><title>Index of /userfiles</title></head><body>
+${tags}<h1>Index of /userfiles</h1>
 <pre><a href="/userfiles/backup.env">backup.env</a>        2026-09-30 03:12  1.2K
 <a href="/userfiles/.git/config">.git/config</a>       2026-09-30 03:12  312
 </pre></body></html>
-`
-      }
+`)
     default:
       return null
   }

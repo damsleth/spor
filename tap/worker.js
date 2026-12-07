@@ -170,8 +170,9 @@ async function baitResponse(request, env, path, response) {
   const html = (response.headers.get("content-type") || "").includes("text/html")
   const empty = [403, 404, 410].includes(response.status) || (response.status === 200 && html && NEVER_HTML.includes(kind))
   if (!empty || !sinkable({ ua: request.headers.get("user-agent") || "", bot: String(request.cf?.verifiedBotCategory || "") })) return null
-  const token = await makeToken(env.CANARY_SECRET, { host, ip: env.RECORD_IP === true ? request.headers.get("cf-connecting-ip") || "" : "", kind })
-  const b = bait(kind, host, token)
+  const probe = { host, ip: env.RECORD_IP === true ? request.headers.get("cf-connecting-ip") || "" : "", kind }
+  const token = await makeToken(env.CANARY_SECRET, probe)
+  const b = bait(kind, host, token, await makeToken(env.CANARY_SECRET, probe))
   if (!b) return null
   response.body?.cancel()
   return {

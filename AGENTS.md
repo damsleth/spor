@@ -77,7 +77,9 @@ count, and a dashboard hostname. Everything else is checkable.
   already counted the probe. Canary contexts and alerts carry IPs only with `RECORD_IP`. It takes
   over `/_internal/` on every host it fronts (the canary keys point there). Any failure in
   it falls back to the origin's answer. `BAIT`, `SINK_EXEMPT` and `IGNORES_ROBOTS` live in
-  `src/report.js`; the bait and tokens in `tap/sink.js`.
+  `src/report.js`; the bait and tokens in `tap/sink.js`. Each bait also carries four of
+  SpikeStrip's ARTEX decoys (`tap/decoys.js`, MIT, keep its notice) as comments only, keyed
+  with a second token for the same probe, so following a decoy is a canary use.
 - **The data point has 18 blobs** (see `tap/worker.js`). The IP is written only with
   `RECORD_IP` (tap) or `recordIp` (server); the visitor hash only with a salt (a `SALTS`
   KV namespace, or the server's in-memory daily salt) or with the IP recording on.

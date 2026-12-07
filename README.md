@@ -34,7 +34,10 @@ language.
   for `/.env`, `/.git/config`, `*.php`, cloud and npm credentials and the like
   with bait, but only where the origin has nothing. The bait holds canary keys
   that point back at your own hosts; a key in use is recorded with the probe
-  it came from and can ping a webhook. AI assistants and search crawlers are
+  it came from and can ping a webhook. The bait's comments carry
+  [SpikeStrip](https://github.com/Arcanum-Sec/SpikeStrip)'s ARTEX decoys: fake
+  routes and planner notes keyed with a canary key, so an AI agent that follows
+  one shows up as a key in use. AI assistants and search crawlers are
   left alone, except those that ignore robots.txt. `?view=sink` shows it all.
 - **Agent-led setup.** [AGENTS.md](AGENTS.md) is written so that an agent can
   stand up an instance end to end.
